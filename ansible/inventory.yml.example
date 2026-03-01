@@ -1,0 +1,18 @@
+all:
+  hosts:
+    delivery-kid:
+      ansible_host: YOUR_SERVER_IP
+      ansible_user: root
+
+      # Domain configuration
+      domain: delivery.cryptograss.live
+      ipfs_gateway_domain: ipfs.cryptograss.live
+
+      # IPFS configuration
+      ipfs_storage_max: "100GB"
+
+      # Pinata (optional - for backup pinning)
+      # pinata_jwt: "your-pinata-jwt-token"
+
+      # Torrent seeding
+      torrent_upload_limit: "10M"  # 10 MB/s upload limit

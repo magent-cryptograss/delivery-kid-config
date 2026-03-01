@@ -1,0 +1,14 @@
+# Ansible
+ansible/inventory.yml
+*.retry
+
+# Secrets
+*.pem
+*.key
+secrets/
+
+# Node
+node_modules/
+
+# OS
+.DS_Store

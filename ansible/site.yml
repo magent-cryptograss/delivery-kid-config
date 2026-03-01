@@ -1,0 +1,275 @@
+---
+# delivery-kid server setup
+# Usage: ansible-playbook -i inventory.yml site.yml
+
+- name: Setup delivery-kid server
+  hosts: delivery-kid
+  become: yes
+
+  vars:
+    ipfs_version: "0.27.0"
+    ipfs_storage_max: "{{ ipfs_storage_max | default('50GB') }}"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install dependencies
+      apt:
+        name:
+          - curl
+          - wget
+          - git
+          - jq
+          - aria2
+          - caddy
+          - nodejs
+          - npm
+        state: present
+
+    # IPFS Installation
+    - name: Check if IPFS is installed
+      command: which ipfs
+      register: ipfs_check
+      ignore_errors: yes
+      changed_when: false
+
+    - name: Download IPFS
+      get_url:
+        url: "https://dist.ipfs.tech/kubo/v{{ ipfs_version }}/kubo_v{{ ipfs_version }}_linux-amd64.tar.gz"
+        dest: /tmp/kubo.tar.gz
+      when: ipfs_check.rc != 0
+
+    - name: Extract IPFS
+      unarchive:
+        src: /tmp/kubo.tar.gz
+        dest: /tmp
+        remote_src: yes
+      when: ipfs_check.rc != 0
+
+    - name: Install IPFS binary
+      command: /tmp/kubo/install.sh
+      when: ipfs_check.rc != 0
+
+    - name: Create IPFS user
+      user:
+        name: ipfs
+        system: yes
+        home: /var/lib/ipfs
+        shell: /bin/false
+
+    - name: Initialize IPFS
+      become_user: ipfs
+      command: ipfs init --profile server
+      args:
+        creates: /var/lib/ipfs/.ipfs/config
+      environment:
+        IPFS_PATH: /var/lib/ipfs/.ipfs
+
+    - name: Configure IPFS storage max
+      become_user: ipfs
+      command: "ipfs config Datastore.StorageMax {{ ipfs_storage_max }}"
+      environment:
+        IPFS_PATH: /var/lib/ipfs/.ipfs
+      changed_when: false
+
+    - name: Configure IPFS to listen on all interfaces (API)
+      become_user: ipfs
+      command: ipfs config Addresses.API /ip4/127.0.0.1/tcp/5001
+      environment:
+        IPFS_PATH: /var/lib/ipfs/.ipfs
+      changed_when: false
+
+    - name: Configure IPFS gateway
+      become_user: ipfs
+      command: ipfs config Addresses.Gateway /ip4/127.0.0.1/tcp/8080
+      environment:
+        IPFS_PATH: /var/lib/ipfs/.ipfs
+      changed_when: false
+
+    - name: Create IPFS systemd service
+      copy:
+        dest: /etc/systemd/system/ipfs.service
+        content: |
+          [Unit]
+          Description=IPFS Daemon
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=ipfs
+          Environment=IPFS_PATH=/var/lib/ipfs/.ipfs
+          ExecStart=/usr/local/bin/ipfs daemon --enable-gc
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start IPFS
+      systemd:
+        name: ipfs
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    # Pinning Service
+    - name: Create pinning service directory
+      file:
+        path: /opt/pinning-service
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Copy pinning service files
+      synchronize:
+        src: ../docker/pinning-service/
+        dest: /opt/pinning-service/
+      notify: restart pinning-service
+
+    - name: Install pinning service dependencies
+      npm:
+        path: /opt/pinning-service
+        state: present
+
+    - name: Create pinning service systemd unit
+      copy:
+        dest: /etc/systemd/system/pinning-service.service
+        content: |
+          [Unit]
+          Description=IPFS Pinning Service
+          After=network.target ipfs.service
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/opt/pinning-service
+          ExecStart=/usr/bin/node server.js
+          Restart=on-failure
+          RestartSec=10
+          Environment=PORT=3001
+          Environment=IPFS_API=http://127.0.0.1:5001
+          {% if pinata_jwt is defined %}
+          Environment=PINATA_JWT={{ pinata_jwt }}
+          {% endif %}
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart pinning-service
+
+    - name: Enable and start pinning service
+      systemd:
+        name: pinning-service
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    # Caddy reverse proxy
+    - name: Configure Caddy
+      copy:
+        dest: /etc/caddy/Caddyfile
+        content: |
+          {{ domain }} {
+              # Pinning service API
+              handle /api/* {
+                  reverse_proxy localhost:3001
+              }
+
+              # Default: info page
+              handle {
+                  respond "delivery-kid - IPFS pinning server" 200
+              }
+          }
+
+          {{ ipfs_gateway_domain | default(domain) }} {
+              # IPFS Gateway
+              reverse_proxy localhost:8080
+          }
+      notify: reload caddy
+
+    - name: Enable and start Caddy
+      systemd:
+        name: caddy
+        enabled: yes
+        state: started
+
+    # aria2 for torrent seeding
+    - name: Create aria2 config directory
+      file:
+        path: /etc/aria2
+        state: directory
+
+    - name: Create aria2 session file
+      file:
+        path: /var/lib/aria2/session
+        state: touch
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Configure aria2
+      copy:
+        dest: /etc/aria2/aria2.conf
+        content: |
+          # aria2 configuration for torrent seeding
+          enable-rpc=true
+          rpc-listen-all=false
+          rpc-listen-port=6800
+
+          # Seeding settings
+          seed-ratio=0
+          seed-time=0
+          max-upload-limit={{ torrent_upload_limit | default('0') }}
+
+          # Session persistence
+          input-file=/var/lib/aria2/session
+          save-session=/var/lib/aria2/session
+          save-session-interval=60
+
+          # Download directory
+          dir=/var/lib/aria2/downloads
+
+          # DHT for public torrents
+          enable-dht=true
+          dht-listen-port=6881
+
+          # Logging
+          log=/var/log/aria2.log
+          log-level=warn
+
+    - name: Create aria2 systemd service
+      copy:
+        dest: /etc/systemd/system/aria2.service
+        content: |
+          [Unit]
+          Description=aria2 BitTorrent Client
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/aria2c --conf-path=/etc/aria2/aria2.conf
+          Restart=on-failure
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start aria2
+      systemd:
+        name: aria2
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+  handlers:
+    - name: restart pinning-service
+      systemd:
+        name: pinning-service
+        state: restarted
+
+    - name: reload caddy
+      systemd:
+        name: caddy
+        state: reloaded
